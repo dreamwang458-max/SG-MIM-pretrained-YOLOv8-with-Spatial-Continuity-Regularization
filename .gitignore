@@ -1,0 +1,29 @@
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Runtime outputs
+runs/
+runs_*/
+outputs/
+logs/
+
+# Weights and checkpoints
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+weights/
+
+# Large data
+*.zip
+*.tar
+*.tar.gz
+*.npz
+*.npy
+
+# IDE files
+.idea/
+.vscode/
