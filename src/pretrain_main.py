@@ -1,13 +1,15 @@
-import copy
+﻿import copy
 import math
 import os
 import random
+from contextlib import contextmanager
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
@@ -39,7 +41,7 @@ def _first_existing_dir(candidates, fallback):
 @dataclass
 class PretrainConfig:
     unlabeled_img_dir: str
-    ckpt_path: str = "./outputs/pretrain/masked_pretrain/yolov8_backbone_masked_pretrain.pth"
+    ckpt_path: str = "./outputs/pretrain/masked_pretrain_sparse/yolov8_backbone_masked_pretrain.pth"
     yolo_source: str = "yolov8s.pt"
     imgsz_ssl: int = 640
     batch_size: int = 64
@@ -71,6 +73,7 @@ class PretrainConfig:
     hidden_dim: int = 256
     image_out_channels: int = 3
     force_retrain: bool = True
+    use_sparse_encoder: bool = True
 
 
 def build_default_pretrain_config() -> PretrainConfig:
@@ -82,7 +85,7 @@ def build_default_pretrain_config() -> PretrainConfig:
         ],
         os.path.join(DATA_ROOT, "images", "train"),
     )
-    ckpt_path = os.path.join(OUTPUT_ROOT, "pretrain", "masked_pretrain", "yolov8_backbone_masked_pretrain.pth")
+    ckpt_path = os.path.join(OUTPUT_ROOT, "pretrain", "masked_pretrain_sparse", "yolov8_backbone_masked_pretrain.pth")
     local_weight = os.path.join(WEIGHTS_ROOT, "yolov8s.pt")
     yolo_source = local_weight if os.path.exists(local_weight) else "yolov8s.pt"
 
@@ -157,14 +160,166 @@ class ImageFolderForMaskedPretrain(Dataset):
         return self.transform(image)
 
 
+def _resize_active_mask(mask: torch.Tensor, output_size: Tuple[int, int]) -> torch.Tensor:
+    if mask.shape[-2:] == output_size:
+        return mask
+    if output_size[0] <= mask.shape[-2] and output_size[1] <= mask.shape[-1]:
+        return F.adaptive_max_pool2d(mask, output_size=output_size)
+    return F.interpolate(mask, size=output_size, mode="nearest")
+
+
+class SparseActivationContext:
+    def __init__(self):
+        self.active_mask: Optional[torch.Tensor] = None
+        self.enabled: bool = False
+
+    @contextmanager
+    def use(self, active_mask: Optional[torch.Tensor]):
+        previous_mask = self.active_mask
+        previous_enabled = self.enabled
+        self.active_mask = active_mask
+        self.enabled = active_mask is not None
+        try:
+            yield
+        finally:
+            self.active_mask = previous_mask
+            self.enabled = previous_enabled
+
+    def mask_for(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        if (not self.enabled) or self.active_mask is None:
+            return None
+        return _resize_active_mask(self.active_mask.to(device=tensor.device, dtype=tensor.dtype), tensor.shape[-2:])
+
+    def update(self, mask: Optional[torch.Tensor]) -> None:
+        self.active_mask = mask
+
+
+class _SparseWrapperBase(nn.Module):
+    def __init__(self, base: nn.Module, context: SparseActivationContext):
+        super().__init__()
+        self.base = base
+        self.context = context
+
+    def _mask(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        return self.context.mask_for(tensor)
+
+    def dense_module(self) -> nn.Module:
+        return self.base
+
+
+class SparseConv2d(_SparseWrapperBase):
+    def __init__(self, base: nn.Conv2d, context: SparseActivationContext):
+        super().__init__(base=base, context=context)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mask = self._mask(x)
+        if mask is None:
+            return self.base(x)
+        y = self.base(x * mask)
+        out_mask = _resize_active_mask(mask, y.shape[-2:])
+        self.context.update(out_mask)
+        return y * out_mask
+
+
+class SparseBatchNorm2d(_SparseWrapperBase):
+    def __init__(self, base: nn.BatchNorm2d, context: SparseActivationContext):
+        super().__init__(base=base, context=context)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mask = self._mask(x)
+        if mask is None:
+            return self.base(x)
+
+        if self.base.training:
+            active = mask.sum().clamp_min(1.0)
+            mean = (x * mask).sum(dim=(0, 2, 3)) / active
+            centered = (x - mean.view(1, -1, 1, 1)) * mask
+            var = centered.square().sum(dim=(0, 2, 3)) / active
+
+            if self.base.track_running_stats:
+                self.base.num_batches_tracked.add_(1)
+                if self.base.momentum is None:
+                    momentum = 1.0 / float(self.base.num_batches_tracked.item())
+                else:
+                    momentum = float(self.base.momentum)
+                self.base.running_mean.mul_(1.0 - momentum).add_(momentum * mean.detach())
+                self.base.running_var.mul_(1.0 - momentum).add_(momentum * var.detach())
+        else:
+            mean = self.base.running_mean
+            var = self.base.running_var
+
+        y = (x - mean.view(1, -1, 1, 1)) / torch.sqrt(var.view(1, -1, 1, 1) + self.base.eps)
+        if self.base.affine:
+            y = y * self.base.weight.view(1, -1, 1, 1) + self.base.bias.view(1, -1, 1, 1)
+        return y * mask
+
+
+class SparseMaxPool2d(_SparseWrapperBase):
+    def __init__(self, base: nn.MaxPool2d, context: SparseActivationContext):
+        super().__init__(base=base, context=context)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mask = self._mask(x)
+        if mask is None:
+            return self.base(x)
+        y = self.base(x * mask)
+        out_mask = _resize_active_mask(mask, y.shape[-2:])
+        self.context.update(out_mask)
+        return y * out_mask
+
+
+class SparseAvgPool2d(_SparseWrapperBase):
+    def __init__(self, base: nn.AvgPool2d, context: SparseActivationContext):
+        super().__init__(base=base, context=context)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        mask = self._mask(x)
+        if mask is None:
+            return self.base(x)
+        y = self.base(x * mask)
+        out_mask = _resize_active_mask(mask, y.shape[-2:])
+        self.context.update(out_mask)
+        return y * out_mask
+
+
+def _convert_dense_module_to_sparse(module: nn.Module, context: SparseActivationContext) -> nn.Module:
+    for name, child in list(module.named_children()):
+        sparse_child = child
+        if isinstance(child, nn.Conv2d):
+            sparse_child = SparseConv2d(child, context)
+        elif isinstance(child, nn.BatchNorm2d):
+            sparse_child = SparseBatchNorm2d(child, context)
+        elif isinstance(child, nn.MaxPool2d):
+            sparse_child = SparseMaxPool2d(child, context)
+        elif isinstance(child, nn.AvgPool2d):
+            sparse_child = SparseAvgPool2d(child, context)
+        else:
+            sparse_child = _convert_dense_module_to_sparse(child, context)
+        setattr(module, name, sparse_child)
+    return module
+
+
+def _unwrap_sparse_module(module: nn.Module) -> nn.Module:
+    for name, child in list(module.named_children()):
+        if isinstance(child, _SparseWrapperBase):
+            setattr(module, name, child.dense_module())
+        else:
+            _unwrap_sparse_module(child)
+    return module
+
+
 class YOLOv8BackboneMultiScale(nn.Module):
-    def __init__(self, yolo_model: YOLO, backbone_end: int = 9, feature_indices=(4, 6, 9)):
+    def __init__(self, yolo_model: YOLO, backbone_end: int = 9, feature_indices=(4, 6, 9), use_sparse: bool = False):
         super().__init__()
         self.feature_indices = tuple(sorted(feature_indices))
         modules = [copy.deepcopy(yolo_model.model.model[i]) for i in range(backbone_end + 1)]
         self.backbone = nn.ModuleList(modules)
+        self.use_sparse = bool(use_sparse)
+        self.sparse_context = SparseActivationContext() if self.use_sparse else None
+        if self.use_sparse:
+            self.backbone = _convert_dense_module_to_sparse(self.backbone, self.sparse_context)
 
-    def forward(self, x: torch.Tensor) -> List[torch.Tensor]:
+    def _forward_backbone(self, x: torch.Tensor) -> List[torch.Tensor]:
         outputs = []
         for idx, layer in enumerate(self.backbone):
             x = layer(x)
@@ -173,6 +328,19 @@ class YOLOv8BackboneMultiScale(nn.Module):
         if len(outputs) != len(self.feature_indices):
             raise RuntimeError(f"Expected {len(self.feature_indices)} features, got {len(outputs)}")
         return outputs
+
+    def forward(self, x: torch.Tensor, visible_mask: Optional[torch.Tensor] = None) -> List[torch.Tensor]:
+        if self.sparse_context is None or visible_mask is None:
+            return self._forward_backbone(x)
+        with self.sparse_context.use(visible_mask):
+            return self._forward_backbone(x)
+
+    def dense_state_dict(self) -> Dict[str, torch.Tensor]:
+        if not self.use_sparse:
+            return self.backbone.state_dict()
+        dense_backbone = copy.deepcopy(self.backbone)
+        dense_backbone = _unwrap_sparse_module(dense_backbone)
+        return dense_backbone.state_dict()
 
 
 class MaskedYOLOPretrainer(nn.Module):
@@ -183,6 +351,7 @@ class MaskedYOLOPretrainer(nn.Module):
             yolo_model=yolo,
             backbone_end=cfg.backbone_end,
             feature_indices=cfg.feature_indices,
+            use_sparse=cfg.use_sparse_encoder,
         )
 
         with torch.no_grad():
@@ -195,15 +364,15 @@ class MaskedYOLOPretrainer(nn.Module):
             image_out_channels=cfg.image_out_channels,
         )
 
-    def extract_features(self, images: torch.Tensor) -> List[torch.Tensor]:
-        return self.encoder(images)
+    def extract_features(self, images: torch.Tensor, visible_mask: Optional[torch.Tensor] = None) -> List[torch.Tensor]:
+        return self.encoder(images, visible_mask=visible_mask)
 
-    def forward(self, masked_images: torch.Tensor) -> torch.Tensor:
-        features = self.extract_features(masked_images)
+    def forward(self, masked_images: torch.Tensor, visible_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        features = self.extract_features(masked_images, visible_mask=visible_mask)
         return self.reconstruction_head(features, output_size=masked_images.shape[-2:])
 
     def backbone_state_dict(self) -> Dict[str, torch.Tensor]:
-        return self.encoder.backbone.state_dict()
+        return self.encoder.dense_state_dict()
 
 
 def build_scheduler(optimizer: torch.optim.Optimizer, cfg: PretrainConfig):
@@ -334,7 +503,10 @@ def pretrain_masked_yolov8_backbone(cfg: PretrainConfig) -> str:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.cuda.amp.autocast(enabled=use_cuda_amp):
-                reconstructed = model(mask_outputs["masked_images"])
+                reconstructed = model(
+                    mask_outputs["masked_images"],
+                    visible_mask=mask_outputs["visible_mask"],
+                )
                 losses = criterion(
                     prediction=reconstructed,
                     target=images,
@@ -428,3 +600,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

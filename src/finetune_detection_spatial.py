@@ -31,7 +31,7 @@ class FinetuneConfig:
     val_img_dir: str
     backbone_ckpt_path: str
     model_source: str = "yolov8s.pt"
-    project: str = "./outputs/finetune/pcb_defect_masked_finetune_spatial_0.35"
+    project: str = "./outputs/finetune/pcb_defect_masked_finetune_sparse_spatial_0.20"
     exp_name: str = "exp"
     num_classes: int = 9
     imgsz: int = 640
@@ -48,7 +48,7 @@ class FinetuneConfig:
     warmup_epochs: int = 5
     patience: int = 40
     weight_decay: float = 5e-4
-    lambda_spatial: float = 0.35  # recommended range: [0.01, 0.1]
+    lambda_spatial: float = 0.20  # recommended range: [0.01, 0.1]
 
     @property
     def data_yaml(self) -> str:
@@ -327,7 +327,7 @@ def build_default_finetune_config() -> FinetuneConfig:
         ],
         os.path.join(DATA_ROOT, "images", "val"),
     )
-    backbone_ckpt_path = os.path.join(OUTPUT_ROOT, "pretrain", "masked_pretrain", "yolov8_backbone_masked_pretrain.pth")
+    backbone_ckpt_path = os.path.join(OUTPUT_ROOT, "pretrain", "masked_pretrain_sparse", "yolov8_backbone_masked_pretrain.pth")
     model_source = os.path.join(WEIGHTS_ROOT, "yolov8s.pt")
     if not os.path.exists(model_source):
         model_source = "yolov8s.pt"
@@ -337,7 +337,7 @@ def build_default_finetune_config() -> FinetuneConfig:
         val_img_dir=val_img_dir,
         backbone_ckpt_path=backbone_ckpt_path,
         model_source=model_source,
-        project=os.path.join(OUTPUT_ROOT, "finetune", "pcb_defect_masked_finetune_spatial_0.35"),
+        project=os.path.join(OUTPUT_ROOT, "finetune", "pcb_defect_masked_finetune_sparse_spatial_0.20"),
         device="0" if torch.cuda.is_available() else "cpu",
     )
 
@@ -356,15 +356,18 @@ def create_data_yaml(cfg: FinetuneConfig) -> None:
 
 def load_pretrained_backbone(model: YOLO, ckpt_path: str, backbone_end: int = 9) -> None:
     ckpt = torch.load(ckpt_path, map_location="cpu")
-    state_dict = ckpt.get("backbone_state_dict")
+    state_dict = ckpt.get("backbone_state_dict") or ckpt.get("dense_backbone_state_dict")
     if state_dict is None:
         raise KeyError(f"Missing backbone_state_dict in checkpoint: {ckpt_path}")
 
     backbone = torch.nn.Sequential(*[model.model.model[i] for i in range(backbone_end + 1)])
     msg = backbone.load_state_dict(state_dict, strict=False)
+    pretrain_cfg = ckpt.get("config") or {}
+    sparse_flag = pretrain_cfg.get("use_sparse_encoder")
     print(
         f"[INFO] backbone loaded from {ckpt_path} | "
-        f"missing={len(msg.missing_keys)}, unexpected={len(msg.unexpected_keys)}"
+        f"missing={len(msg.missing_keys)}, unexpected={len(msg.unexpected_keys)}, "
+        f"use_sparse_encoder={sparse_flag}"
     )
 
 
